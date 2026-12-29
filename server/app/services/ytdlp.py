@@ -9,17 +9,29 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
 from ..errors import CodedError
+from .egress import Egress, EgressError
 
 log = logging.getLogger(__name__)
 
 UPDATE_EVERY = 24 * 3600
+# Po blokadzie YouTube nie pytamy go (odsłuch i pobieranie) coraz dłużej: 30 min, 1 h, 2 h… do 6 h.
+BLOCK_WAIT = 30 * 60
+BLOCK_WAIT_MAX = 6 * 3600
+COOKIES_FOR = 3600  # tyle po blokadzie używamy ciasteczek (jeśli są)
+
+# Nie samo „proxy” – przy blokadzie w kraju yt-dlp radzi „use a VPN or a proxy server”.
+_PROXY_ERROR = re.compile(r"unable to connect to proxy|proxyerror|socks|tunnel connection failed|"
+                          r"proxy authentication required", re.IGNORECASE)
+_PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy")
 
 
 class YtDlpError(CodedError):
@@ -55,6 +67,38 @@ class YtDlp:
         # przy blokadzie albo gdy utwór wymaga zalogowania ([with_cookies_until]).
         self.cookies_file: Path | None = None
         self.cookies_until = 0.0
+        self.egress: Egress | None = None  # którędy yt-dlp wychodzi na świat (None – bezpośrednio)
+        self.blocked_until = 0.0  # YouTube blokuje – do tej chwili go nie pytamy
+        self.last_blocked: str | None = None  # id ostatnio zablokowanego utworu – do sprawdzania połączenia
+        self._block_wait = BLOCK_WAIT
+
+    # ---------------------------------------------------------------- blokada YouTube
+
+    @property
+    def blocked(self) -> bool:
+        return time.time() < self.blocked_until
+
+    def on_blocked(self, video_id: str | None = None) -> None:
+        self.last_blocked = video_id or self.last_blocked
+        if self.blocked:
+            return  # kilka zapytań naraz trafiło na tę samą blokadę
+        self.blocked_until = time.time() + self._block_wait
+        log.warning("YouTube blokuje pobieranie – przerwa na %d min", self._block_wait // 60)
+        self._block_wait = min(self._block_wait * 2, BLOCK_WAIT_MAX)
+
+    def on_success(self) -> None:
+        self._block_wait = BLOCK_WAIT
+
+    def unblock(self) -> None:
+        self.blocked_until = 0.0
+
+    def retry_with_cookies(self, e: YtDlpError) -> bool:
+        """Blokada albo utwór tylko dla zalogowanych: czy próbować drugi raz z ciasteczkami."""
+        if not ((e.blocked or e.needs_login) and self.has_cookies and not self.cookies_active()):
+            return False
+        if e.blocked:
+            self.cookies_until = time.time() + COOKIES_FOR
+        return True
 
     @property
     def has_cookies(self) -> bool:
@@ -105,10 +149,21 @@ class YtDlp:
         return []
 
     async def _run(self, *args: str, on_line: Callable[[str], None] | None = None, timeout: float = 900,
-                   cookies: bool = False) -> str:
+                   cookies: bool = False, network: bool = True) -> str:
+        env, proxy = self._env(), None
+        if network and self.egress is not None:
+            try:
+                proxy = await self.egress.url()
+            except EgressError as e:
+                raise YtDlpError(e.code, **e.params) from e
+        if proxy is not None:
+            # W środowisku, nie w poleceniu – hasła do proxy nie widać na liście procesów.
+            env = {k: v for k, v in env.items() if k.lower() not in _PROXY_ENV}
+            env.update(http_proxy=proxy, https_proxy=proxy)
+            args = ("--downloader", "m3u8:native", *args)  # ffmpeg nie zna SOCKS i poszedłby domowym łączem
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "yt_dlp", *self._js_runtime_args(), *self._cookie_args(cookies), *args,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._env(),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
         )
         out: list[str] = []
         err_tail: list[str] = []
@@ -134,12 +189,14 @@ class YtDlp:
         if proc.returncode != 0:
             errors = [l for l in err_tail if l.startswith("ERROR")] or err_tail[-3:]
             raw = " ".join(errors)
+            if proxy is not None and _PROXY_ERROR.search(raw):
+                raise YtDlpError("egress.unreachable")
             code, params = _friendly(raw) if raw.strip() else ("ytdlp.failed", {"code": proc.returncode})
             raise YtDlpError(code, blocked=is_blocked(raw), needs_login=needs_login(raw), **params)
         return "\n".join(out)
 
     async def version(self) -> str:
-        return (await self._run("--version", timeout=30)).strip()
+        return (await self._run("--version", timeout=30, network=False)).strip()
 
     async def search(self, term: str, timeout: float = 60) -> list[dict]:
         """Wyszukiwanie przez yt-dlp (np. „scsearch20:…”) – lista wyników bez szczegółów."""
@@ -148,7 +205,7 @@ class YtDlp:
 
     async def extractors(self) -> list[str]:
         """Nazwy obsługiwanych serwisów (bez wariantów „serwis:coś” i wyszukiwarek)."""
-        out = await self._run("--list-extractors", timeout=60)
+        out = await self._run("--list-extractors", timeout=60, network=False)
         names: dict[str, str] = {}
         for line in out.splitlines():
             line = line.strip()
@@ -192,7 +249,8 @@ class YtDlp:
         return DownloadResult(audio[0], info)
 
     async def fetch_audio(self, url: str, workdir: Path, on_info: Callable[[str, int | None], None],
-                          fmt: str = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio") -> None:
+                          fmt: str = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+                          cookies: bool = False) -> None:
         """Pobiera dźwięk do odsłuchu (albo obraz teledysku – inny [fmt]) bez konwersji do workdir/audio.<ext>.
 
         on_info(ext, rozmiar) jest wołane, zanim zacznie się pobieranie – plik rośnie
@@ -209,8 +267,13 @@ class YtDlp:
             "-f", fmt, "--no-playlist", "--no-part",
             "--no-simulate", "--print", "before_dl:NATIINFO %(ext)s %(filesize)s %(filesize_approx)s",
             "-o", str(workdir / "audio.%(ext)s"), url,
-            on_line=parse, timeout=600,
+            on_line=parse, timeout=600, cookies=cookies,
         )
+
+    async def check(self, video_id: str) -> None:
+        """Czy YouTube wpuszcza (bez pobierania pliku) – błąd, jeśli nie."""
+        await self._run("-f", "bestaudio/best", "--simulate", "--no-playlist", "--no-warnings",
+                        "--socket-timeout", "15", f"https://www.youtube.com/watch?v={video_id}", timeout=60)
 
     # ---------------------------------------------------------------- aktualizacja
 

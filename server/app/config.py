@@ -75,6 +75,11 @@ class Settings(BaseSettings):
         return self.data_dir / "cookies.txt"
 
     @property
+    def egress_dir(self) -> Path:
+        """Proxy / WireGuard dla yt-dlp (klucze i hasła – tylko dla właściciela plików, poza kopiami)."""
+        return self.data_dir / "egress"
+
+    @property
     def trash_dir(self) -> Path:
         return self.data_dir / "trash"
 

@@ -106,6 +106,11 @@ Gdzie trafiają zmiany:
 | POST | `/api/online/downloads/resume` | Wznów kolejkę wstrzymaną przez blokadę YouTube |
 | PUT | `/api/online/cookies` | Plik `cookies.txt` zapasowego konta YouTube (multipart `file`, admin) – używany tylko przy blokadzie / utworach wymagających logowania |
 | DELETE | `/api/online/cookies` | Usuń ciasteczka (admin) |
+| GET | `/api/online/egress` | Połączenie yt-dlp ze światem (admin): `mode` (`direct`/`proxy`/`wireguard`), `proxy` bez loginu i hasła, `has_wireguard`, `endpoint`, `wireguard_available` |
+| PUT | `/api/online/egress` | `{"mode", "proxy"?}` (admin) – zmiana trybu; bez `proxy` zostaje zapisany adres |
+| PUT | `/api/online/egress/wireguard` | Plik `.conf` WireGuard (multipart `file`, admin) – od razu włączony |
+| DELETE | `/api/online/egress` | Połączenie bezpośrednie, zapisany adres i klucze są usuwane (admin) |
+| POST | `/api/online/egress/check` | Sprawdzenie (admin): `youtube` (`ok`/`blocked`/`error`), `ip`, `home_ip`. Adres IP podaje api.ipify.org – tylko po kliknięciu „Sprawdź” |
 | GET | `/api/online/clip?artist=&title=&video_id=&track_id=` | Teledysk do utworu (tło odtwarzacza): `{video_id}`; 404 – brak |
 | GET | `/api/online/video/{videoId}` | Obraz teledysku (bez dźwięku, ≤720p) – z `Range` i pamięcią podręczną |
 | GET | `/api/online/preview/{videoId}` | Odsłuch bez pobierania – z przewijaniem (`Range`) i pamięcią podręczną (`NATI_PREVIEW_CACHE_MB`) |

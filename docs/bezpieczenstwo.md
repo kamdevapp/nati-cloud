@@ -88,3 +88,8 @@ Przy wystawieniu do internetu:
 Kopia zapasowa zawiera bazę z kontami (skróty haseł, sekrety weryfikacji dwuetapowej) i klucz
 podpisujący tokeny. Traktuj plik kopii jak hasło: nie wysyłaj go nikomu, trzymaj na zaszyfrowanym
 dysku albo w zaszyfrowanym archiwum.
+
+## Proxy i WireGuard dla YouTube
+Ustawia je tylko administrator. Adres proxy z hasłem i klucze WireGuard leżą w `data/egress` (prawa 0600), nie wracają
+do aplikacji, nie trafiają do dziennika, na listę procesów ani do kopii zapasowych. Z pliku `.conf` brane są tylko znane pola
+(polecenia typu `PostUp` są pomijane). Gdy tunel nie działa, pobieranie kończy się błędem – nie wraca na domowy adres.

@@ -75,6 +75,9 @@ class PreviewCache:
         if (f := self.cached(video_id)) is not None:
             return f
         if video_id not in self._active:
+            # Trwa blokada YouTube – nie pytamy go znowu, bo to ją tylko przedłuża.
+            if url is None and self.ytdlp.blocked and not self.ytdlp.cookies_active():
+                raise YtDlpError("ytdlp.blocked", blocked=True)
             info_ready: asyncio.Future[PreviewFile] = asyncio.get_running_loop().create_future()
             task = asyncio.create_task(self._fetch(video_id, info_ready, url))
             self._active[video_id] = (None, task)  # type: ignore[assignment]
@@ -111,18 +114,28 @@ class PreviewCache:
         try:
             source = url or f"https://www.youtube.com/watch?v={video_id}"
             fmt = self.fmt if url is None else "bestaudio/best"
-            await self.ytdlp.fetch_audio(source, workdir, on_info, fmt)
+            try:
+                await self.ytdlp.fetch_audio(source, workdir, on_info, fmt)
+            except YtDlpError as e:
+                if pf is not None or not self.ytdlp.retry_with_cookies(e):
+                    raise
+                shutil.rmtree(workdir, ignore_errors=True)
+                await self.ytdlp.fetch_audio(source, workdir, on_info, fmt, cookies=True)
             if pf is None:
                 raise YtDlpError("ytdlp.no_info")
             final = self.dir / f"{video_id}.{pf.ext}"
             pf.path.replace(final)
             pf.path, pf.size = final, final.stat().st_size
+            if url is None:
+                self.ytdlp.on_success()
         except asyncio.CancelledError:
             if pf is not None:
                 pf.error = "przerwane"
             raise
         except Exception as e:
             log.warning("Odsłuch %s nie powiódł się: %s", video_id, e)
+            if url is None and getattr(e, "blocked", False):
+                self.ytdlp.on_blocked(video_id)
             if not info_ready.done():
                 info_ready.set_exception(e if isinstance(e, YtDlpError) else YtDlpError(error=str(e)))
             if pf is not None:

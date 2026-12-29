@@ -30,10 +30,6 @@ ACTIVE = ("queued", "downloading", "processing")
 PAUSE = (2.0, 5.0)
 BIG_QUEUE = 10
 PAUSE_BIG = (6.0, 14.0)
-# Po blokadzie kolejka czeka coraz dłużej: 30 min, 1 h, 2 h… do 6 h.
-BLOCK_WAIT = 30 * 60
-BLOCK_WAIT_MAX = 6 * 3600
-COOKIES_FOR = 3600  # tyle po blokadzie używamy ciasteczek (jeśli są)
 
 
 def job_url(job: DownloadJob) -> str:
@@ -68,8 +64,6 @@ class DownloadManager:
         self.pace = True  # przerwy między pobraniami (w testach wyłączane)
         self._gate = asyncio.Lock()
         self._next_at = 0.0
-        self.blocked_until = 0.0  # kolejka wstrzymana przez blokadę YouTube
-        self._block_wait = BLOCK_WAIT
 
     # ---------------------------------------------------------------- cykl życia
 
@@ -94,18 +88,18 @@ class DownloadManager:
         self._wake.set()
 
     @property
+    def blocked_until(self) -> float:
+        """Kolejka wstrzymana przez blokadę YouTube (wspólną z odsłuchem)."""
+        return self.ytdlp.blocked_until
+
+    @property
     def blocked(self) -> bool:
-        return time.time() < self.blocked_until
+        return self.ytdlp.blocked
 
     def resume(self) -> None:
         """Wznów kolejkę od razu (np. po dodaniu ciasteczek)."""
-        self.blocked_until = 0.0
+        self.ytdlp.unblock()
         self._wake.set()
-
-    def _on_blocked(self) -> None:
-        self.blocked_until = time.time() + self._block_wait
-        log.warning("YouTube blokuje pobieranie – kolejka wstrzymana na %d min", self._block_wait // 60)
-        self._block_wait = min(self._block_wait * 2, BLOCK_WAIT_MAX)
 
     def _queued(self) -> int:
         with self._session_factory() as db:
@@ -114,7 +108,7 @@ class DownloadManager:
     async def _wait_turn(self, n: int) -> None:
         """Czeka na swoją kolej: koniec blokady, przerwa od poprzedniego pobrania, przy dużej kolejce – jeden naraz."""
         while self.blocked:
-            await asyncio.sleep(min(self.blocked_until - time.time(), 30) + 0.1)
+            await asyncio.sleep(max(0, min(self.blocked_until - time.time(), 30)) + 0.1)
         if not self.pace:
             return
         big = self._queued() >= BIG_QUEUE
@@ -217,21 +211,19 @@ class DownloadManager:
                 result = await self.ytdlp.download(job_url(job), workdir, progress)
             except YtDlpError as e:
                 # Blokada albo utwór tylko dla zalogowanych – druga próba z ciasteczkami, jeśli są.
-                if not ((e.blocked or e.needs_login) and self.ytdlp.has_cookies and not self.ytdlp.cookies_active()):
+                if not self.ytdlp.retry_with_cookies(e):
                     raise
-                if e.blocked:
-                    self.ytdlp.cookies_until = time.time() + COOKIES_FOR
                 shutil.rmtree(workdir, ignore_errors=True)
                 result = await self.ytdlp.download(job_url(job), workdir, progress, cookies=True)
         except YtDlpError as e:
             if e.blocked:
                 # Zadanie wraca do kolejki; spróbujemy po przerwie.
-                self._on_blocked()
+                self.ytdlp.on_blocked(job.source_id if job.source == "ytmusic" else None)
                 self._set(job_id, status="queued", progress=0.0, **_error(e))
                 return
             self._set(job_id, status="error", finished_at=_now(), **_error(e))
             return
-        self._block_wait = BLOCK_WAIT  # udane pobranie – blokada minęła
+        self.ytdlp.on_success()  # udane pobranie – blokada minęła
         self._set(job_id, status="processing", progress=1.0)
 
         info = result.info

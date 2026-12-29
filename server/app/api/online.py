@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import json
 import re
 import time
@@ -10,6 +12,7 @@ from functools import lru_cache
 
 from typing import Annotated, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
@@ -18,6 +21,7 @@ from sqlalchemy import delete, select
 
 from ..errors import AppError, CodedError
 from ..config import get_settings
+from ..messages import render
 from ..db.models import DownloadJob, Track
 from ..security import DB, AdminUser, CuratorUser, CurrentUser, StreamUser
 from ..services import online_search, other_sources
@@ -343,6 +347,95 @@ async def upload_cookies(_: AdminUser, manager: Manager, file: Annotated[UploadF
 def remove_cookies(_: AdminUser, manager: Manager):
     get_settings().cookies_file.unlink(missing_ok=True)
     manager.ytdlp.cookies_until = 0.0
+
+
+# ---------------------------------------------------------------- połączenie z YouTube (proxy / WireGuard)
+
+class EgressIn(BaseModel):
+    mode: Literal["direct", "proxy", "wireguard"]
+    proxy: str | None = Field(default=None, max_length=512)  # None – bez zmiany zapisanego adresu
+
+
+class EgressCheck(BaseModel):
+    ip: str | None = None  # adres, którym wychodzi yt-dlp
+    home_ip: str | None = None  # zwykły adres serwera
+    youtube: Literal["ok", "blocked", "error"]
+    error: str | None = None
+    code: str | None = None
+
+
+def _egress_changed(manager: DownloadManager) -> dict:
+    manager.resume()  # nowe wyjście – blokada dotyczyła poprzedniego adresu
+    return manager.ytdlp.egress.as_dict()
+
+
+@router.get("/egress")
+def get_egress(_: AdminUser, manager: Manager):
+    return manager.ytdlp.egress.as_dict()
+
+
+@router.put("/egress")
+async def set_egress(body: EgressIn, _: AdminUser, manager: Manager):
+    try:
+        await manager.ytdlp.egress.set_mode(body.mode, body.proxy)
+    except CodedError as e:
+        raise AppError.of(e) from e
+    return _egress_changed(manager)
+
+
+@router.put("/egress/wireguard")
+async def upload_wireguard(_: AdminUser, manager: Manager, file: Annotated[UploadFile, File()]):
+    """Plik .conf od dostawcy VPN (albo z domowego serwera WireGuard) – od razu włączony."""
+    data = await file.read(64 * 1024 + 1)
+    if len(data) > 64 * 1024:
+        raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "egress.bad_wireguard")
+    try:
+        await manager.ytdlp.egress.set_wireguard(data.decode(errors="replace"))
+    except CodedError as e:
+        raise AppError.of(e) from e
+    return _egress_changed(manager)
+
+
+@router.delete("/egress")
+async def clear_egress(_: AdminUser, manager: Manager):
+    """Z powrotem bezpośrednio; zapisany adres proxy i klucze WireGuard są usuwane."""
+    await manager.ytdlp.egress.clear()
+    return _egress_changed(manager)
+
+
+async def _public_ip(proxy: str | None) -> str | None:
+    try:
+        async with httpx.AsyncClient(proxy=proxy, timeout=12, trust_env=False) as client:
+            return str(ipaddress.ip_address((await client.get("https://api.ipify.org")).text.strip()))
+    except (httpx.HTTPError, ValueError, OSError):
+        return None
+
+
+@router.post("/egress/check", response_model=EgressCheck)
+async def check_egress(_: AdminUser, manager: Manager):
+    """Czy wyjście działa, czy adres jest inny niż domowy i czy YouTube wpuszcza."""
+    ytdlp = manager.ytdlp
+    try:
+        proxy = await ytdlp.egress.url()
+    except CodedError as e:
+        return EgressCheck(youtube="error", error=str(e), code=e.code)
+    home, ip = await asyncio.gather(_public_ip(None), _public_ip(proxy) if proxy else asyncio.sleep(0))
+    result = EgressCheck(ip=ip if proxy else home, home_ip=home, youtube="ok")
+    try:
+        if proxy and ip is None:
+            raise CodedError("egress.unreachable")
+        # Blokada bywa częściowa (popularne filmy przechodzą) – najlepiej sprawdza utwór ostatnio zablokowany.
+        await ytdlp.check(ytdlp.last_blocked or "dQw4w9WgXcQ")
+    except TimeoutError:
+        result.youtube, result.code = "error", "youtube.unavailable"
+        result.error = render(result.code)
+    except CodedError as e:
+        result.youtube = "blocked" if getattr(e, "blocked", False) else "error"
+        result.error, result.code = str(e), e.code
+    else:
+        if manager.blocked:
+            manager.resume()
+    return result
 
 
 @router.post("/ytdlp/update")

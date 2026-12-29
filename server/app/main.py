@@ -24,6 +24,7 @@ from .services.enrich import Enricher
 from .services.library_edit import LibraryEditor
 from .services.preview import PreviewCache
 from .services.scanner import LibraryScanner
+from .services.egress import Egress
 from .services.ytdlp import YtDlp
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
                                      write_tags=settings.write_tags)
     ytdlp = YtDlp(settings.tools_dir)
     ytdlp.cookies_file = settings.cookies_file
+    ytdlp.egress = Egress(settings.egress_dir)
     app.state.downloads = DownloadManager(
         db.new_session,
         ytdlp,
@@ -89,6 +91,7 @@ async def lifespan(app: FastAPI):
     await app.state.downloads.stop()
     await app.state.preview.stop()
     await app.state.video.stop()
+    await ytdlp.egress.stop()
     db.close_db()
 
 

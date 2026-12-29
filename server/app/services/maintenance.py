@@ -287,7 +287,7 @@ def apply_pending(s: Settings) -> str | None:
     if wipe.exists():
         downloads = json.loads(wipe.read_text(encoding="utf-8")).get("downloads", False)
         _remove_db(s)
-        for path in (s.covers_dir, s.trash_dir, s.cache_dir, s.data_dir / "tmp"):
+        for path in (s.covers_dir, s.trash_dir, s.cache_dir, s.data_dir / "tmp", s.egress_dir):
             _empty(path)
         if downloads:
             _empty(s.online_dir)
